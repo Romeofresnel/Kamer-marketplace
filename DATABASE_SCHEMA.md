@@ -1,861 +1,778 @@
-# Schéma de base de données — Marketplace E-commerce (Node.js + Express + MongoDB)
+# Kamer-marketplace — Schéma de base de données détaillé
 
-Ce document décrit **toutes les collections** nécessaires pour mettre sur pied une API e-commerce robuste de type **marketplace**, où coexistent deux types d’utilisateurs :
+Document de référence technique pour l'API Node.js + Express + MongoDB (Mongoose).
 
-- **Clients** (acheteurs)
-- **Vendeurs** (marchands qui gèrent une boutique et vendent des produits)
-- (+ rôle **Admin** pour la plateforme)
-
-> Convention : toutes les collections contiennent automatiquement `_id`, `createdAt`, `updatedAt` (via `timestamps: true` de Mongoose). Les références entre collections sont représentées par `ObjectId` + `ref`.
+Ce schéma implémente **toutes les règles métier validées** :
+- 3 rôles : client, seller, admin
+- 3 plans vendeur (Basic 3% / Milieu 2% / Pro 0,1%) + plan expiré à 25%
+- Quotas de produits phares (3 / 5 / 8) + placement payant 2 semaines
+- Paiement en 2 phases (50% immédiat / 50% après confirmation)
+- Confirmation client par QR code, push ou app
+- Relance à 48h, auto-confirmation à J+7
+- 3 tentatives de reversement max puis annulation
+- Remboursement par le vendeur, système de trust score (±5), badge vérifié
+- Messagerie privée + groupes de vente (mêmes tables)
 
 ---
 
-## 1. Vue d’ensemble des collections
+## Conventions globales
 
-| # | Collection | Rôle |
+- Tous les documents ont `_id` (ObjectId) auto-généré par MongoDB.
+- Tous les schémas activent `timestamps: true` → ajoute `createdAt` et `updatedAt`.
+- Les relations sont représentées par `ObjectId` + `ref`.
+- Les champs `(snapshot)` sont copiés au moment T et ne changent plus, même si la source change.
+- Les champs marqués `(denormalized)` sont recalculés pour performance.
+- Soft delete via `deletedAt` quand applicable.
+
+---
+
+## 1. `users`
+
+Authentification commune à tous les rôles + adresses et panier embarqués.
+
+| Champ | Type | Détails |
 |---|---|---|
-| 1 | `users` | Compte unique (auth, rôle, profil commun) |
-| 2 | `clients` | Profil spécifique des acheteurs |
-| 3 | `sellers` | Profil spécifique des vendeurs |
-| 4 | `shops` | Boutique d’un vendeur (vitrine) |
-| 5 | `addresses` | Adresses de livraison / facturation |
-| 6 | `categories` | Catégories de produits (arbre) |
-| 7 | `brands` | Marques |
-| 8 | `products` | Produits mis en vente |
-| 9 | `productVariants` | Déclinaisons (taille, couleur, SKU…) |
-| 10 | `inventories` | Stock par variante / entrepôt |
-| 11 | `stockMovements` | Historique des mouvements de stock |
-| 12 | `reviews` | Avis / notes produits |
-| 13 | `questions` | Questions/Réponses sur produits |
-| 14 | `carts` | Paniers clients |
-| 15 | `wishlists` | Listes de souhaits |
-| 16 | `orders` | Commandes |
-| 17 | `orderItems` | Lignes de commande (si non embarquées) |
-| 18 | `payments` | Paiements |
-| 19 | `refunds` | Remboursements |
-| 20 | `shipments` | Expéditions / livraisons |
-| 21 | `shippingMethods` | Méthodes et tarifs de livraison |
-| 22 | `returns` | Retours produits |
-| 23 | `disputes` | Litiges client / vendeur |
-| 24 | `coupons` | Codes promo |
-| 25 | `promotions` | Campagnes / réductions |
-| 26 | `payouts` | Reversements aux vendeurs |
-| 27 | `transactions` | Mouvements financiers (ledger) |
-| 28 | `wallets` | Portefeuille vendeur/client |
-| 29 | `notifications` | Notifications in-app / email / push |
-| 30 | `messages` | Messagerie client ↔ vendeur |
-| 31 | `conversations` | Fil de discussion |
-| 32 | `supportTickets` | Service client (SAV) |
-| 33 | `banners` | Bannières / mises en avant |
-| 34 | `roles` / `permissions` | RBAC (si admin avancé) |
-| 35 | `sessions` | Sessions / refresh tokens |
-| 36 | `tokens` | Vérif email, reset password, 2FA |
-| 37 | `auditLogs` | Journal d’audit |
-| 38 | `settings` | Paramètres globaux plateforme |
-| 39 | `taxes` | Règles de TVA / taxes |
-| 40 | `files` | Uploads / médias |
+| `email` | String | unique, lowercase, required |
+| `phone` | String | unique sparse |
+| `passwordHash` | String | bcrypt |
+| `firstName` | String | required |
+| `lastName` | String | required |
+| `avatar` | String | URL |
+| `role` | String | enum: `client` \| `seller` \| `admin`, required |
+| `status` | String | enum: `pending` \| `active` \| `suspended` \| `banned`, default `pending` |
+| `emailVerifiedAt` | Date | |
+| `phoneVerifiedAt` | Date | |
+| `twoFactorEnabled` | Boolean | default false |
+| `lastLoginAt` | Date | |
+| `locale` | String | default `fr` |
+| `timezone` | String | |
+| `preferredCurrency` | String | default `XAF` |
+| `addresses` | Array | voir sous-schéma ci-dessous |
+| `cart` | Object | voir sous-schéma ci-dessous |
+| `notificationPrefs` | Object | `{ inApp: Boolean, push: Boolean, email: Boolean }` |
+| `refreshTokenHash` | String | pour JWT refresh |
+| `passwordResetToken` | String | |
+| `passwordResetExpiresAt` | Date | |
+| `emailVerificationToken` | String | |
+| `deletedAt` | Date | soft delete |
 
----
-
-## 2. Détail des collections
-
-### 2.1 `users`
-Compte d’authentification commun. Le champ `role` distingue client / vendeur / admin.
-
-```js
-{
-  _id,
-  email: { type: String, unique: true, required: true, lowercase: true },
-  phone: { type: String, unique: true, sparse: true },
-  passwordHash: String,
-  firstName: String,
-  lastName: String,
-  avatar: String,              // URL
-  role: { type: String, enum: ['client', 'seller', 'admin'], required: true },
-  status: { type: String, enum: ['pending', 'active', 'suspended', 'banned'], default: 'pending' },
-  emailVerifiedAt: Date,
-  phoneVerifiedAt: Date,
-  twoFactorEnabled: { type: Boolean, default: false },
-  lastLoginAt: Date,
-  locale: { type: String, default: 'fr' },
-  timezone: String,
-  deletedAt: Date              // soft delete
-}
+**Sous-schéma `addresses[]`** :
 ```
-**Indexes** : `email` unique, `phone` unique sparse, `role`.
-
----
-
-### 2.2 `clients`
-Extension du user pour les acheteurs.
-```js
 {
-  userId: { type: ObjectId, ref: 'User', unique: true, required: true },
-  defaultAddressId: { type: ObjectId, ref: 'Address' },
-  loyaltyPoints: { type: Number, default: 0 },
-  birthDate: Date,
-  gender: { type: String, enum: ['male', 'female', 'other'] }
+  _id, label ("Domicile", "Bureau"),
+  fullName, phone,
+  country, region, city, street, postalCode,
+  location: { type: 'Point', coordinates: [lng, lat] },
+  isDefault: Boolean,
+  type: enum 'shipping' | 'billing' | 'both'
 }
 ```
 
----
-
-### 2.3 `sellers`
-Extension du user pour les vendeurs.
-```js
+**Sous-schéma `cart`** :
+```
 {
-  userId: { type: ObjectId, ref: 'User', unique: true, required: true },
-  companyName: String,
-  taxId: String,                 // NIU / SIRET / Registre commerce
-  idDocumentUrl: String,         // KYC
-  kycStatus: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
-  kycReviewedAt: Date,
-  rating: { type: Number, default: 0 },
-  totalSales: { type: Number, default: 0 },
-  commissionRate: { type: Number, default: 0.10 },  // 10% par défaut
-  bankAccount: {
-    holder: String,
-    iban: String,
-    bic: String,
-    mobileMoneyProvider: String, // MTN MoMo, Orange Money...
-    mobileMoneyNumber: String
-  }
+  items: [{
+    productId: ObjectId ref Product,
+    variantId: ObjectId,          // l'_id de la variante dans products.variants
+    shopId: ObjectId ref Shop,
+    quantity: Number,
+    priceSnapshot: Number,
+    currency: String,
+    addedAt: Date
+  }],
+  couponCode: String,
+  updatedAt: Date
 }
 ```
 
+**Index** : `email` unique, `phone` unique sparse, `role`, `addresses.location` 2dsphere.
+
 ---
 
-### 2.4 `shops`
-Une boutique par vendeur (ou plusieurs selon règles business).
-```js
-{
-  sellerId: { type: ObjectId, ref: 'Seller', required: true },
-  name: { type: String, required: true },
-  slug: { type: String, unique: true },
-  description: String,
-  logo: String,
-  banner: String,
-  categories: [{ type: ObjectId, ref: 'Category' }],
-  addressId: { type: ObjectId, ref: 'Address' },
-  contactEmail: String,
-  contactPhone: String,
-  socialLinks: { facebook: String, instagram: String, whatsapp: String },
-  rating: { type: Number, default: 0 },
-  reviewsCount: { type: Number, default: 0 },
-  isActive: { type: Boolean, default: true },
-  openingHours: [{ day: String, open: String, close: String }]
-}
+## 2. `sellers`
+
+Extension du user pour les vendeurs : abonnement, KYC, QR code, comptes de paiement.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `userId` | ObjectId ref User | unique, required |
+| `companyName` | String | |
+| `taxId` | String | NIU / SIRET |
+| `idDocumentUrl` | String | URL du document KYC |
+| `kycStatus` | String | enum: `pending` \| `approved` \| `rejected`, default `pending` |
+| `kycReviewedAt` | Date | |
+| `kycReviewedBy` | ObjectId ref User | admin |
+| `subscriptionPlan` | String | enum: `basic` \| `mid` \| `pro` \| `expired`, default `basic` |
+| `subscriptionStartedAt` | Date | |
+| `subscriptionExpiresAt` | Date | à surveiller par cron |
+| `subscriptionAutoRenew` | Boolean | default false |
+| `lastSubscriptionPaymentId` | ObjectId ref Payment | |
+| `confirmationQrToken` | String | UUID unique pour le QR de confirmation |
+| `payoutMethod` | String | enum: `bank` \| `orange_money` \| `mtn_money` |
+| `payoutDetails` | Object | voir ci-dessous |
+| `totalSalesCount` | Number | default 0 |
+| `totalRevenue` | Number | default 0 |
+| `failedPayoutsCount` | Number | default 0 (compteur pour déclencher un blocage éventuel) |
+
+**Sous-schéma `payoutDetails`** :
 ```
-**Indexes** : `slug` unique, `sellerId`.
-
----
-
-### 2.5 `addresses`
-```js
 {
-  userId: { type: ObjectId, ref: 'User', required: true },
-  label: String,                // "Domicile", "Bureau"
-  fullName: String,
-  phone: String,
-  country: String,
-  region: String,
-  city: String,
-  street: String,
-  postalCode: String,
-  location: {                   // GeoJSON
-    type: { type: String, enum: ['Point'], default: 'Point' },
-    coordinates: [Number]       // [lng, lat]
-  },
-  isDefault: { type: Boolean, default: false },
-  type: { type: String, enum: ['shipping', 'billing', 'both'], default: 'both' }
-}
-```
-**Indexes** : `userId`, `location` 2dsphere.
-
----
-
-### 2.6 `categories`
-Arbre de catégories (parent/enfant).
-```js
-{
-  name: { type: String, required: true },
-  slug: { type: String, unique: true },
-  parentId: { type: ObjectId, ref: 'Category', default: null },
-  ancestors: [{ _id: ObjectId, name: String, slug: String }],
-  image: String,
-  icon: String,
-  order: Number,
-  isActive: { type: Boolean, default: true }
+  bank: { holder, iban, bic, bankName },
+  orangeMoney: { phone, holder },
+  mtnMoney: { phone, holder }
 }
 ```
 
+**Règles de plan (constantes dans le code, pas en base)** :
+
+| Plan | Boutiques max | Phares gratuits | Commission |
+|---|---|---|---|
+| basic | 1 | 3 | 0.03 |
+| mid | 5 | 5 | 0.02 |
+| pro | 10 | 8 | 0.001 |
+| expired | illimité (mais boutique cachée) | 0 | 0.25 |
+
+**Index** : `userId` unique, `confirmationQrToken` unique, `subscriptionPlan`, `subscriptionExpiresAt` (pour cron d'expiration).
+
 ---
 
-### 2.7 `brands`
-```js
-{
-  name: { type: String, required: true, unique: true },
-  slug: String,
-  logo: String,
-  description: String
-}
+## 3. `shops`
+
+La boutique d'un vendeur. Un vendeur peut en avoir 1 / 5 / 10 selon son plan.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `sellerId` | ObjectId ref Seller | required |
+| `name` | String | required |
+| `slug` | String | unique, généré à partir du nom |
+| `description` | String | |
+| `logo` | String | URL |
+| `banner` | String | URL |
+| `categoryIds` | [ObjectId] ref Category | catégories principales |
+| `contact` | Object | `{ email, phone, whatsapp }` |
+| `socialLinks` | Object | `{ facebook, instagram, tiktok }` |
+| `address` | Object | `{ country, city, street, location: { type: 'Point', coordinates } }` |
+| `openingHours` | Array | `[{ day, open, close }]` |
+| `followersCount` | Number | (denormalized) default 0 |
+| `trustScore` | Number | default 0, plancher 0 |
+| `verifiedBadge` | Boolean | default false |
+| `badgeSuspendedUntil` | Date | si défini, le badge est suspendu jusqu'à cette date |
+| `totalOrdersCount` | Number | (denormalized) |
+| `confirmedOrdersCount` | Number | (denormalized) |
+| `featuredProductsCount` | Number | (denormalized) produits phares actifs |
+| `isVisible` | Boolean | default true, passe à false si abonnement expiré |
+| `isActive` | Boolean | default true (désactivation manuelle par admin) |
+
+**Règles de calcul du trust score** :
+- +5 : confirmation client reçue, livraison dans les délais, remboursement correct
+- −5 : remboursement légitime refusé/ignoré, reversement échoué, commande annulée pour non-livraison
+- Badge obtenu à ≥ 50 points
+- Badge perdu si descend sous 20 points
+- Suspension 7 jours sur refus de remboursement
+
+**Index** : `slug` unique, `sellerId`, `followersCount` desc (top shops), `isVisible + isActive`, `verifiedBadge`, `address.location` 2dsphere.
+
+---
+
+## 4. `shopFollowers`
+
+Qui suit quelle boutique. Table de jointure.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `shopId` | ObjectId ref Shop | required |
+| `userId` | ObjectId ref User | required |
+| `followedAt` | Date | default now |
+| `notificationsEnabled` | Boolean | default true (nouveaux produits, posts de groupe) |
+
+**Index** : compound `(shopId, userId)` unique, `shopId`, `userId`.
+
+---
+
+## 5. `categories`
+
+Arborescence des catégories.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `name` | String | required |
+| `slug` | String | unique |
+| `parentId` | ObjectId ref Category | nullable |
+| `ancestors` | Array | `[{ _id, name, slug }]` pour breadcrumb rapide |
+| `image` | String | |
+| `icon` | String | |
+| `order` | Number | ordre d'affichage |
+| `isActive` | Boolean | default true |
+
+**Index** : `slug` unique, `parentId`.
+
+---
+
+## 6. `products`
+
+Produits avec **variantes embarquées** (taille / couleur…).
+
+| Champ | Type | Détails |
+|---|---|---|
+| `shopId` | ObjectId ref Shop | required |
+| `sellerId` | ObjectId ref Seller | required (denormalized pour requêtes vendeur) |
+| `title` | String | required |
+| `slug` | String | unique |
+| `description` | String | |
+| `shortDescription` | String | |
+| `categoryId` | ObjectId ref Category | required |
+| `tags` | [String] | |
+| `images` | [String] | URLs |
+| `basePrice` | Number | required |
+| `compareAtPrice` | Number | prix barré |
+| `currency` | String | required |
+| `hasVariants` | Boolean | default false |
+| `variants` | Array | voir ci-dessous |
+| `sku` | String | si pas de variantes |
+| `stock` | Number | si pas de variantes |
+| `attributes` | Array | `[{ name, value }]` (matériau, poids…) |
+| `weightGrams` | Number | |
+| `dimensions` | Object | `{ length, width, height }` |
+| `status` | String | enum: `draft` \| `pending` \| `published` \| `archived` \| `suspended` |
+| `isFeatured` | Boolean | produit phare actif |
+| `featuredSource` | String | enum: `quota` \| `paid` |
+| `featuredStartedAt` | Date | |
+| `featuredUntil` | Date | date de fin du boost (pour les paid, +14 jours) |
+| `featuredPaymentId` | ObjectId ref Payment | si paid |
+| `likesCount` | Number | (denormalized) |
+| `commentsCount` | Number | (denormalized) |
+| `salesCount` | Number | (denormalized) |
+| `viewsCount` | Number | (denormalized) |
+| `publishedAt` | Date | |
+| `deletedAt` | Date | soft delete |
+
+**Sous-schéma `variants[]`** :
 ```
-
----
-
-### 2.8 `products`
-```js
 {
-  shopId: { type: ObjectId, ref: 'Shop', required: true },
-  sellerId: { type: ObjectId, ref: 'Seller', required: true },
-  title: { type: String, required: true },
-  slug: { type: String, unique: true },
-  description: String,
-  shortDescription: String,
-  categoryId: { type: ObjectId, ref: 'Category', required: true },
-  brandId: { type: ObjectId, ref: 'Brand' },
-  tags: [String],
-  images: [String],
-  basePrice: { type: Number, required: true },
-  compareAtPrice: Number,       // prix barré
-  currency: { type: String, default: 'XAF' },
-  hasVariants: { type: Boolean, default: false },
-  attributes: [{ name: String, value: String }], // matière, poids...
-  sku: { type: String, unique: true, sparse: true },
-  stock: { type: Number, default: 0 },           // si pas de variantes
-  weightGrams: Number,
-  dimensions: { length: Number, width: Number, height: Number },
-  status: { type: String, enum: ['draft', 'pending', 'published', 'archived'], default: 'draft' },
-  isFeatured: Boolean,
-  rating: { type: Number, default: 0 },
-  reviewsCount: { type: Number, default: 0 },
-  salesCount: { type: Number, default: 0 },
-  viewsCount: { type: Number, default: 0 },
-  publishedAt: Date
-}
-```
-**Indexes** : `slug` unique, `shopId`, `categoryId`, `sellerId`, text index sur `title`+`description`+`tags`.
-
----
-
-### 2.9 `productVariants`
-```js
-{
-  productId: { type: ObjectId, ref: 'Product', required: true },
-  sku: { type: String, unique: true },
-  options: [{ name: String, value: String }], // ex: [{name:'color', value:'rouge'}]
+  _id,                              // auto
+  sku: String (unique globalement),
+  options: [{ name: 'color', value: 'rouge' }, { name: 'size', value: 'M' }],
   price: Number,
   compareAtPrice: Number,
   stock: Number,
   images: [String],
-  barcode: String,
-  isActive: { type: Boolean, default: true }
-}
-```
-
----
-
-### 2.10 `inventories`
-Stock par variante et par entrepôt (si multi-entrepôts).
-```js
-{
-  productId: { type: ObjectId, ref: 'Product' },
-  variantId: { type: ObjectId, ref: 'ProductVariant' },
-  warehouseId: ObjectId,        // optionnel
-  quantity: Number,
-  reserved: Number,             // réservé par paniers/commandes
-  safetyStock: Number
-}
-```
-
----
-
-### 2.11 `stockMovements`
-```js
-{
-  productId: ObjectId,
-  variantId: ObjectId,
-  type: { type: String, enum: ['in', 'out', 'adjust', 'return', 'reserve', 'release'] },
-  quantity: Number,
-  reason: String,
-  orderId: { type: ObjectId, ref: 'Order' },
-  createdBy: { type: ObjectId, ref: 'User' }
-}
-```
-
----
-
-### 2.12 `reviews`
-```js
-{
-  productId: { type: ObjectId, ref: 'Product', required: true },
-  orderId: { type: ObjectId, ref: 'Order' },   // review vérifiée
-  userId: { type: ObjectId, ref: 'User', required: true },
-  rating: { type: Number, min: 1, max: 5, required: true },
-  title: String,
-  comment: String,
-  images: [String],
-  sellerReply: { message: String, repliedAt: Date },
-  status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
-  helpfulCount: Number
-}
-```
-**Index** composite : `productId + userId` unique.
-
----
-
-### 2.13 `questions`
-Q/R publiques sur un produit.
-```js
-{
-  productId: ObjectId,
-  userId: ObjectId,
-  question: String,
-  answers: [{
-    sellerId: ObjectId,
-    userId: ObjectId,
-    message: String,
-    createdAt: Date
-  }],
-  isPublic: { type: Boolean, default: true }
-}
-```
-
----
-
-### 2.14 `carts`
-```js
-{
-  userId: { type: ObjectId, ref: 'User' },        // null si anonyme
-  sessionId: String,                              // pour invités
-  items: [{
-    productId: ObjectId,
-    variantId: ObjectId,
-    shopId: ObjectId,
-    quantity: Number,
-    priceSnapshot: Number
-  }],
-  couponCode: String,
-  subtotal: Number,
-  total: Number,
-  currency: String,
-  expiresAt: Date
-}
-```
-
----
-
-### 2.15 `wishlists`
-```js
-{
-  userId: ObjectId,
-  name: { type: String, default: 'Ma liste' },
-  products: [{ productId: ObjectId, addedAt: Date }],
-  isPublic: Boolean
-}
-```
-
----
-
-### 2.16 `orders`
-Commande globale (peut contenir plusieurs vendeurs → sub-orders).
-```js
-{
-  orderNumber: { type: String, unique: true },   // ex: KM-2026-000123
-  clientId: { type: ObjectId, ref: 'Client', required: true },
-  items: [{
-    productId: ObjectId,
-    variantId: ObjectId,
-    sellerId: ObjectId,
-    shopId: ObjectId,
-    title: String,
-    image: String,
-    unitPrice: Number,
-    quantity: Number,
-    subtotal: Number,
-    status: { type: String, enum: [
-      'pending', 'confirmed', 'preparing', 'shipped',
-      'delivered', 'cancelled', 'returned'
-    ]}
-  }],
-  shippingAddress: { /* snapshot address */ },
-  billingAddress: { /* snapshot */ },
-  shippingMethod: String,
-  shippingFee: Number,
-  tax: Number,
-  discount: Number,
-  couponCode: String,
-  subtotal: Number,
-  total: Number,
-  currency: String,
-  paymentStatus: { type: String, enum: ['unpaid', 'paid', 'partially_refunded', 'refunded', 'failed'] },
-  orderStatus: { type: String, enum: [
-    'pending', 'confirmed', 'processing', 'shipped',
-    'delivered', 'cancelled', 'returned'
-  ], default: 'pending' },
-  placedAt: Date,
-  deliveredAt: Date,
-  cancelledAt: Date,
-  cancellationReason: String,
-  notes: String
-}
-```
-**Indexes** : `orderNumber` unique, `clientId`, `items.sellerId`, `placedAt`.
-
-> Si tu préfères, extrais `orderItems` dans une **collection séparée** pour faciliter les requêtes côté vendeur.
-
----
-
-### 2.17 `orderItems` (optionnel, si non embarqué)
-```js
-{
-  orderId: ObjectId,
-  productId: ObjectId,
-  variantId: ObjectId,
-  sellerId: ObjectId,
-  shopId: ObjectId,
-  quantity: Number,
-  unitPrice: Number,
-  subtotal: Number,
-  status: String,
-  trackingNumber: String
-}
-```
-
----
-
-### 2.18 `payments`
-```js
-{
-  orderId: { type: ObjectId, ref: 'Order', required: true },
-  clientId: ObjectId,
-  amount: Number,
-  currency: String,
-  provider: { type: String, enum: ['stripe', 'paypal', 'mtn_momo', 'orange_money', 'cash_on_delivery', 'bank_transfer'] },
-  providerPaymentId: String,
-  providerResponse: Object,
-  status: { type: String, enum: ['pending', 'succeeded', 'failed', 'refunded', 'cancelled'] },
-  paidAt: Date,
-  failureReason: String
-}
-```
-
----
-
-### 2.19 `refunds`
-```js
-{
-  orderId: ObjectId,
-  paymentId: ObjectId,
-  amount: Number,
-  reason: String,
-  status: { type: String, enum: ['requested', 'approved', 'processing', 'completed', 'rejected'] },
-  initiatedBy: ObjectId,
-  processedAt: Date
-}
-```
-
----
-
-### 2.20 `shipments`
-```js
-{
-  orderId: ObjectId,
-  sellerId: ObjectId,
-  items: [{ orderItemId: ObjectId, quantity: Number }],
-  carrier: String,              // DHL, La Poste, coursier local
-  trackingNumber: String,
-  trackingUrl: String,
-  status: { type: String, enum: ['pending', 'in_transit', 'delivered', 'failed', 'returned'] },
-  shippedAt: Date,
-  estimatedDelivery: Date,
-  deliveredAt: Date
-}
-```
-
----
-
-### 2.21 `shippingMethods`
-```js
-{
-  name: String,                // "Livraison standard Douala"
-  carrier: String,
-  regions: [String],
-  minDays: Number,
-  maxDays: Number,
-  baseFee: Number,
-  perKgFee: Number,
-  freeAbove: Number,           // gratuit si panier > X
   isActive: Boolean
 }
 ```
 
+**Index** : `slug` unique, `shopId`, `sellerId`, `categoryId`, `status + isFeatured`, `featuredUntil` (pour cron de désactivation), text index sur `title + description + tags`.
+
 ---
 
-### 2.22 `returns`
-```js
+## 7. `productLikes`
+
+| Champ | Type | Détails |
+|---|---|---|
+| `productId` | ObjectId ref Product | required |
+| `userId` | ObjectId ref User | required |
+
+**Index** : compound `(productId, userId)` unique, `productId`, `userId`.
+
+---
+
+## 8. `productComments`
+
+Commentaires + réponses.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `productId` | ObjectId ref Product | required |
+| `userId` | ObjectId ref User | required |
+| `content` | String | required, max 1000 chars |
+| `parentId` | ObjectId ref ProductComment | nullable (pour les réponses) |
+| `likesCount` | Number | default 0 |
+| `isEdited` | Boolean | default false |
+| `isDeleted` | Boolean | default false |
+
+**Index** : `productId + createdAt`, `userId`, `parentId`.
+
+---
+
+## 9. `orders`
+
+Commande client + lignes embarquées (une par produit). C'est **la table la plus riche** car elle porte tout le cycle de vie de la transaction.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `orderNumber` | String | unique, human-readable (ex: `KM-2026-000123`) |
+| `clientId` | ObjectId ref User | required |
+| `items` | Array | voir ci-dessous |
+| `shippingAddress` | Object | snapshot complet |
+| `billingAddress` | Object | snapshot (optionnel) |
+| `subtotal` | Number | somme des subtotals items |
+| `shippingFee` | Number | |
+| `tax` | Number | |
+| `discount` | Number | |
+| `couponCode` | String | |
+| `total` | Number | montant payé par le client |
+| `currency` | String | |
+| `paymentId` | ObjectId ref Payment | |
+| `paymentStatus` | String | enum: `unpaid` \| `paid` \| `partially_refunded` \| `refunded` \| `failed` |
+| `orderStatus` | String | enum: `pending` \| `processing` \| `shipped` \| `delivered` \| `completed` \| `cancelled` \| `partially_refunded` \| `refunded` (calculé depuis les items) |
+| `placedAt` | Date | |
+| `notes` | String | message du client |
+
+**Sous-schéma `items[]` — le cœur du système** :
+```
 {
-  orderId: ObjectId,
-  orderItemId: ObjectId,
-  clientId: ObjectId,
-  sellerId: ObjectId,
-  reason: String,
-  description: String,
-  images: [String],
-  status: { type: String, enum: ['requested', 'approved', 'rejected', 'received', 'refunded'] },
-  resolvedAt: Date
+  _id,
+  productId, variantId, sellerId, shopId,
+  
+  // snapshot au moment de la commande
+  title, image, unitPrice, currency, quantity, subtotal,
+  
+  // commission calculée au moment de la commande selon le plan du vendeur
+  commissionRate,          // ex: 0.03, 0.02, 0.001, 0.25
+  commissionAmount,
+  sellerNet,               // subtotal - commissionAmount
+  initialPayoutAmount,     // sellerNet * 0.5
+  finalPayoutAmount,       // sellerNet * 0.5
+  
+  // cycle de vie
+  status,                  // enum: pending | preparing | shipped | delivered | confirmed_by_client | cancelled | returned | refunded
+  
+  // logistique
+  trackingNumber, trackingCarrier,
+  shippedAt,
+  deliveredAt,             // renseigné quand le vendeur marque comme livré
+  confirmationDeadline,    // = deliveredAt + 7 jours
+  
+  // confirmation
+  clientConfirmedAt,
+  confirmationMethod,      // enum: qr_scan | push | app | auto
+  autoConfirmedAt,
+  
+  // payouts
+  initialPayoutId,         // ref Payout (phase 1 - 50%)
+  finalPayoutId,           // ref Payout (phase 2 - 50%, nullable jusqu'à confirmation)
+  
+  // annulation
+  cancelledAt,
+  cancelledBy,             // enum: client | seller | system
+  cancellationReason,
+  
+  // remboursement
+  refundRequestedAt,
+  refundReason,
+  refundStatus,            // enum: none | pending | approved | refused | completed
+  refundRefusedReason,
+  refundAmount,
+  refundedAt,
+  refundPayoutId           // ref Payout (type refund)
 }
 ```
 
+**Index** : `orderNumber` unique, `clientId + placedAt`, `items.sellerId + items.status`, `items.shopId`, `orderStatus`, `items.confirmationDeadline` (cron auto-confirmation).
+
 ---
 
-### 2.23 `disputes`
-```js
-{
-  orderId: ObjectId,
-  openedBy: { type: String, enum: ['client', 'seller'] },
-  clientId: ObjectId,
-  sellerId: ObjectId,
-  subject: String,
-  description: String,
-  evidences: [String],
-  status: { type: String, enum: ['open', 'under_review', 'resolved', 'closed'] },
-  resolution: String,
-  assignedTo: ObjectId          // admin
-}
+## 10. `payments`
+
+**Tout l'argent entrant** dans la plateforme (commande client, abonnement vendeur, placement produit phare).
+
+| Champ | Type | Détails |
+|---|---|---|
+| `type` | String | enum: `order` \| `subscription` \| `featured_placement` |
+| `payerId` | ObjectId ref User | |
+| `orderId` | ObjectId ref Order | si type=order |
+| `sellerId` | ObjectId ref Seller | si type=subscription ou featured |
+| `productId` | ObjectId ref Product | si type=featured |
+| `subscriptionPlan` | String | si type=subscription |
+| `amount` | Number | |
+| `currency` | String | |
+| `provider` | String | enum: `card_stripe` \| `orange_money` \| `mtn_money` |
+| `providerPaymentId` | String | ID fourni par le prestataire |
+| `providerResponse` | Object | réponse brute (pour debug) |
+| `status` | String | enum: `pending` \| `succeeded` \| `failed` \| `refunded` \| `cancelled` |
+| `paidAt` | Date | |
+| `failedAt` | Date | |
+| `failureReason` | String | |
+| `idempotencyKey` | String | unique, pour éviter doubles paiements |
+| `metadata` | Object | |
+
+**Index** : `payerId`, `orderId`, `sellerId`, `type + status`, `providerPaymentId`, `idempotencyKey` unique.
+
+---
+
+## 11. `payouts`
+
+**Tout l'argent sortant** de la plateforme vers les vendeurs (ou remboursements vers clients).
+
+| Champ | Type | Détails |
+|---|---|---|
+| `sellerId` | ObjectId ref Seller | (null si refund vers client) |
+| `clientId` | ObjectId ref User | (renseigné si phase=refund) |
+| `orderId` | ObjectId ref Order | |
+| `orderItemId` | ObjectId | l'_id de la ligne concernée dans `orders.items` |
+| `phase` | String | enum: `initial` \| `final` \| `refund` |
+| `amount` | Number | |
+| `currency` | String | |
+| `method` | String | enum: `bank` \| `orange_money` \| `mtn_money` |
+| `recipientDetails` | Object | snapshot des coordonnées (au cas où elles changent) |
+| `providerTransferId` | String | ID du virement côté prestataire |
+| `providerResponse` | Object | |
+| `status` | String | enum: `pending` \| `processing` \| `success` \| `failed` \| `cancelled` |
+| `attemptCount` | Number | default 0, max 3 |
+| `lastAttemptAt` | Date | |
+| `nextRetryAt` | Date | quand retenter (backoff exponentiel) |
+| `failureReason` | String | |
+| `completedAt` | Date | |
+
+**Règle cron** : toutes les X minutes, reprendre les `payouts` où `status=failed && attemptCount<3 && nextRetryAt<=now`. À 3 échecs : `status=cancelled`, marquer la ligne de commande comme annulée, notifier client et vendeur.
+
+**Index** : `sellerId + status`, `orderId`, `orderItemId`, `phase`, `status + nextRetryAt` (retry job).
+
+---
+
+## 12. `notifications`
+
+Toutes les notifs in-app. Le push et l'email sont envoyés en parallèle via des services externes mais on garde toujours la trace ici.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `userId` | ObjectId ref User | required |
+| `type` | String | enum (voir liste ci-dessous) |
+| `title` | String | |
+| `body` | String | |
+| `data` | Object | payload (orderId, shopId, messageId…) |
+| `channels` | Object | `{ inApp: true, push: Boolean, email: Boolean }` |
+| `inAppReadAt` | Date | |
+| `pushSentAt` | Date | |
+| `emailSentAt` | Date | |
+| `priority` | String | enum: `low` \| `normal` \| `high` |
+| `actionUrl` | String | deep link vers l'écran concerné |
+
+**Types d'événements à prévoir** :
+- `order_placed`, `order_paid`, `order_shipped`, `order_delivered`
+- `confirmation_reminder_48h`, `order_auto_confirmed`
+- `new_order_received` (vendeur)
+- `payout_sent`, `payout_failed`, `bank_details_issue`
+- `order_cancelled_payout_failure`
+- `refund_requested` (vendeur), `refund_approved`, `refund_refused`, `refund_completed`
+- `badge_obtained`, `badge_suspended`, `trust_score_updated`
+- `subscription_expiring_soon` (7 jours avant), `subscription_expired`
+- `new_follower`, `new_like`, `new_comment`, `new_reply`
+- `new_group_post`, `added_to_group`, `removed_from_group`
+- `new_message`
+- `featured_product_expiring`, `featured_placement_confirmed`
+
+**Index** : `userId + createdAt` desc, `userId + inAppReadAt` (compter les non lues), `type`.
+
+---
+
+## 13. `conversations`
+
+**Sert à la fois** aux discussions privées client ↔ vendeur **et** aux groupes de vente. Différencié par le champ `type`.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `type` | String | enum: `direct` \| `group` |
+| `name` | String | (pour les groupes) |
+| `description` | String | (pour les groupes) |
+| `coverImage` | String | (pour les groupes) |
+| `shopId` | ObjectId ref Shop | (pour les groupes, propriétaire) |
+| `createdBy` | ObjectId ref User | |
+| `participantUserIds` | [ObjectId] | (denormalized, surtout utile pour les direct chats) |
+| `memberCount` | Number | (denormalized) |
+| `productContext` | ObjectId ref Product | si la conv. démarre depuis un produit |
+| `orderContext` | ObjectId ref Order | si la conv. est liée à une commande |
+| `lastMessage` | Object | `{ content, senderId, sentAt, type }` |
+| `lastActivityAt` | Date | pour trier |
+| `isArchived` | Boolean | |
+
+**Règle métier** :
+- À la **création d'un groupe** (type=`group`), l'API insère automatiquement **un `conversationMembers` pour chaque follower** de la boutique.
+- En **direct**, `participantUserIds` contient exactement 2 users.
+
+**Index** : `type + lastActivityAt` desc, `participantUserIds`, `shopId + type`.
+
+---
+
+## 14. `conversationMembers`
+
+Membres d'une conversation — indispensable quand un groupe peut avoir des milliers d'abonnés.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `conversationId` | ObjectId ref Conversation | required |
+| `userId` | ObjectId ref User | required |
+| `role` | String | enum: `member` \| `admin` \| `owner` (owner = vendeur créateur) |
+| `joinedAt` | Date | default now |
+| `leftAt` | Date | renseigné si quitté ou exclu |
+| `removedBy` | ObjectId ref User | si exclu par le owner |
+| `mutedUntil` | Date | |
+| `lastReadMessageId` | ObjectId ref Message | |
+| `lastReadAt` | Date | |
+| `unreadCount` | Number | (denormalized) |
+
+**Index** : compound `(conversationId, userId)` unique, `userId + leftAt` (lister les conversations actives d'un user), `conversationId + leftAt`.
+
+---
+
+## 15. `messages`
+
+Messages privés ET posts dans les groupes.
+
+| Champ | Type | Détails |
+|---|---|---|
+| `conversationId` | ObjectId ref Conversation | required |
+| `senderId` | ObjectId ref User | required |
+| `type` | String | enum: `text` \| `image` \| `product` \| `order` \| `system` |
+| `content` | String | |
+| `attachments` | Array | `[{ url, mimeType, size, width, height }]` |
+| `productRef` | ObjectId ref Product | si le message met en avant un produit |
+| `orderRef` | ObjectId ref Order | |
+| `replyToMessageId` | ObjectId ref Message | réponse à un autre message |
+| `readBy` | Array | `[{ userId, readAt }]` (surtout utile pour les groupes) |
+| `reactions` | Array | `[{ userId, emoji, reactedAt }]` |
+| `editedAt` | Date | |
+| `isDeleted` | Boolean | |
+| `deletedAt` | Date | |
+| `deletedBy` | ObjectId ref User | |
+
+**Index** : `conversationId + createdAt` desc (charger l'historique), `senderId`.
+
+---
+
+## Flux critiques — comment les données bougent
+
+### Flux 1 : Le client passe une commande (multi-vendeurs)
+
+```
+1. POST /orders
+   ├─ Création d'1 `orders` avec N items (groupés par vendeur)
+   ├─ Calcul de la commission de chaque item selon le plan du vendeur
+   ├─ Calcul de initialPayoutAmount (50%) et finalPayoutAmount (50%)
+   └─ orders.paymentStatus = 'unpaid', items[*].status = 'pending'
+
+2. POST /payments (Stripe / Orange Money / MTN)
+   ├─ Création d'1 `payments` (type=order, status=pending)
+   ├─ Redirection/interaction avec le provider
+   └─ Webhook du provider -> payments.status = 'succeeded'
+
+3. Trigger automatique après succès du paiement :
+   ├─ orders.paymentStatus = 'paid', items[*].status = 'preparing'
+   ├─ Pour CHAQUE vendeur distinct :
+   │    ├─ Création d'1 `payouts` (phase=initial, status=pending)
+   │    ├─ Appel API provider pour virement au vendeur
+   │    └─ Au succès : payouts.status = 'success', items[*].initialPayoutId renseigné
+   ├─ Notification au client : order_paid
+   └─ Notification à CHAQUE vendeur : new_order_received
+```
+
+### Flux 2 : Le vendeur livre, le client confirme
+
+```
+1. PATCH /orders/:id/items/:itemId/ship (par le vendeur)
+   ├─ items[i].status = 'shipped', items[i].shippedAt = now
+   └─ Notif client : order_shipped
+
+2. PATCH /orders/:id/items/:itemId/deliver (par le vendeur)
+   ├─ items[i].status = 'delivered', items[i].deliveredAt = now
+   ├─ items[i].confirmationDeadline = now + 7 jours
+   └─ Notif client : order_delivered (avec CTA "Confirmer")
+
+3. POST /orders/confirm (par le client - 3 canaux)
+   Canal QR : POST /confirm-qr  body: { qrToken, orderItemId }
+     → récupère le seller via confirmationQrToken
+     → vérifie que l'item appartient bien au client et au seller
+   Canal push : deep link vers l'app avec orderItemId
+   Canal app : bouton dans l'écran de commande
+   
+   Traitement identique dans les 3 cas :
+   ├─ items[i].status = 'confirmed_by_client'
+   ├─ items[i].clientConfirmedAt = now
+   ├─ items[i].confirmationMethod = 'qr_scan' | 'push' | 'app'
+   ├─ Création d'1 `payouts` (phase=final, status=pending)
+   ├─ Appel API provider pour virement des 50% restants
+   ├─ shops.confirmedOrdersCount++, shops.trustScore += 5
+   ├─ Recalcul verifiedBadge
+   └─ Notif vendeur : trust_score_updated
+```
+
+### Flux 3 : Confirmation automatique à J+7
+
+```
+Cron quotidien :
+  Filtrer orders.items où :
+    - status = 'delivered'
+    - confirmationDeadline <= now
+    - clientConfirmedAt = null
+  
+  Pour chaque item :
+    ├─ items[i].status = 'confirmed_by_client'
+    ├─ items[i].autoConfirmedAt = now
+    ├─ items[i].confirmationMethod = 'auto'
+    ├─ Déclencher le payout final (phase=final)
+    ├─ shops.trustScore += 5 (on considère que c'est une livraison réussie)
+    └─ Notif client + vendeur : order_auto_confirmed
+```
+
+### Flux 4 : Relance à 48h
+
+```
+Cron toutes les heures :
+  Filtrer orders.items où :
+    - status = 'delivered'
+    - deliveredAt + 48h <= now
+    - clientConfirmedAt = null
+    - dernière notif confirmation_reminder_48h > 24h ou inexistante
+  
+  Pour chaque item :
+    └─ Notif client : confirmation_reminder_48h
+```
+
+### Flux 5 : Échec de reversement (3 essais)
+
+```
+Cron toutes les 30 min :
+  Filtrer payouts où :
+    - status = 'failed'
+    - attemptCount < 3
+    - nextRetryAt <= now
+  
+  Pour chaque payout :
+    ├─ Retry via l'API provider
+    ├─ attemptCount++, lastAttemptAt = now
+    ├─ Succès : status = 'success', completedAt = now
+    └─ Échec :
+         ├─ nextRetryAt = now + backoff(attemptCount)   // ex: 30min, 2h, 6h
+         ├─ failureReason renseigné
+         └─ Si attemptCount >= 3 :
+              ├─ payouts.status = 'cancelled'
+              ├─ orders.items[i].status = 'cancelled'
+              ├─ orders.items[i].cancelledBy = 'system'
+              ├─ orders.items[i].cancellationReason = 'payout_failed_3_attempts'
+              ├─ Rembourser le client (créer payouts phase=refund)
+              ├─ sellers.failedPayoutsCount++, shops.trustScore -= 5
+              ├─ Notif client : order_cancelled_payout_failure
+              └─ Notif vendeur : bank_details_issue
+```
+
+### Flux 6 : Demande et traitement de remboursement
+
+```
+1. POST /orders/:id/items/:itemId/refund-request (par le client)
+   ├─ items[i].refundStatus = 'pending'
+   ├─ items[i].refundRequestedAt = now
+   ├─ items[i].refundReason = body.reason
+   └─ Notif vendeur : refund_requested
+
+2. POST /orders/:id/items/:itemId/refund-approve (par le vendeur)
+   ├─ items[i].refundStatus = 'approved'
+   ├─ Création d'1 `payouts` (phase=refund, clientId renseigné)
+   ├─ Virement vers le client
+   ├─ Au succès : items[i].refundStatus = 'completed', refundedAt = now
+   ├─ shops.trustScore += 5
+   └─ Notif client : refund_completed
+
+   OU
+   
+   POST /orders/:id/items/:itemId/refund-refuse
+   ├─ items[i].refundStatus = 'refused'
+   ├─ items[i].refundRefusedReason = body.reason
+   └─ (pas de pénalité automatique ici car motif peut être légitime ;
+       l'admin tranche en cas de litige)
+
+3. Si le vendeur IGNORE la demande pendant > 48h :
+   Cron :
+     ├─ shops.trustScore -= 5
+     ├─ shops.badgeSuspendedUntil = now + 7 jours
+     ├─ shops.verifiedBadge = false
+     └─ Notif vendeur : badge_suspended
+```
+
+### Flux 7 : Création d'un groupe de vente
+
+```
+POST /shops/:shopId/groups
+   ├─ Création d'1 `conversations` (type=group, shopId renseigné)
+   ├─ Insertion d'1 `conversationMembers` pour le vendeur (role=owner)
+   └─ Pour chaque shopFollowers de ce shop :
+        ├─ Insertion d'1 `conversationMembers` (role=member)
+        └─ Notif : added_to_group
+```
+
+### Flux 8 : Abonnement vendeur qui expire
+
+```
+Cron quotidien :
+  Filtrer sellers où subscriptionExpiresAt <= now :
+    ├─ sellers.subscriptionPlan = 'expired'
+    ├─ Pour chacune de ses shops : shops.isVisible = false
+    ├─ Ses produits ne sortent plus dans les listings publics (filtrés à la requête)
+    ├─ La commission appliquée devient 25%
+    └─ Notif vendeur : subscription_expired
+
+Cron 7 jours avant :
+    └─ Notif vendeur : subscription_expiring_soon
 ```
 
 ---
 
-### 2.24 `coupons`
-```js
-{
-  code: { type: String, unique: true },
-  description: String,
-  type: { type: String, enum: ['percentage', 'fixed', 'free_shipping'] },
-  value: Number,
-  minOrderAmount: Number,
-  maxDiscount: Number,
-  usageLimit: Number,
-  usageLimitPerUser: Number,
-  usedCount: { type: Number, default: 0 },
-  appliesTo: { type: String, enum: ['all', 'category', 'product', 'shop'] },
-  targetIds: [ObjectId],
-  startsAt: Date,
-  endsAt: Date,
-  isActive: Boolean,
-  createdBy: ObjectId
-}
-```
+## Résumé des index critiques à créer dès le début
+
+| Collection | Index | Raison |
+|---|---|---|
+| users | `email` unique | login |
+| users | `addresses.location` 2dsphere | géoloc |
+| sellers | `confirmationQrToken` unique | scan QR |
+| sellers | `subscriptionExpiresAt` | cron expiration |
+| shops | `slug` unique | URLs publiques |
+| shops | `followersCount` desc | top shops |
+| products | text (`title + description + tags`) | recherche |
+| products | `featuredUntil` | cron désactivation |
+| orders | `orderNumber` unique | référence client |
+| orders | `items.sellerId + items.status` | dashboard vendeur |
+| orders | `items.confirmationDeadline` | cron auto-confirm |
+| payments | `idempotencyKey` unique | éviter doubles paiements |
+| payouts | `status + nextRetryAt` | cron de retry |
+| notifications | `userId + inAppReadAt` | badge notifs |
+| conversations | `participantUserIds` | lister les convs d'un user |
+| conversationMembers | `(conversationId, userId)` unique | éviter doublons |
+| messages | `conversationId + createdAt` desc | charger l'historique |
 
 ---
 
-### 2.25 `promotions`
-Campagnes marketing globales ou par boutique.
-```js
-{
-  title: String,
-  description: String,
-  banner: String,
-  discountType: { type: String, enum: ['percentage', 'fixed'] },
-  discountValue: Number,
-  productIds: [ObjectId],
-  shopId: ObjectId,
-  startsAt: Date,
-  endsAt: Date,
-  isActive: Boolean
-}
-```
-
----
-
-### 2.26 `payouts`
-Reversement des ventes au vendeur.
-```js
-{
-  sellerId: ObjectId,
-  amount: Number,
-  currency: String,
-  method: { type: String, enum: ['bank_transfer', 'mobile_money'] },
-  status: { type: String, enum: ['pending', 'processing', 'paid', 'failed'] },
-  periodStart: Date,
-  periodEnd: Date,
-  orderIds: [ObjectId],
-  transactionRef: String,
-  processedAt: Date
-}
-```
-
----
-
-### 2.27 `transactions`
-Ledger financier (double entrée simplifiée).
-```js
-{
-  userId: ObjectId,
-  walletId: ObjectId,
-  type: { type: String, enum: ['sale', 'refund', 'commission', 'payout', 'adjustment'] },
-  direction: { type: String, enum: ['credit', 'debit'] },
-  amount: Number,
-  currency: String,
-  balanceAfter: Number,
-  reference: String,
-  relatedOrderId: ObjectId,
-  relatedPaymentId: ObjectId,
-  note: String
-}
-```
-
----
-
-### 2.28 `wallets`
-```js
-{
-  userId: ObjectId,
-  balance: { type: Number, default: 0 },
-  pendingBalance: { type: Number, default: 0 },  // fonds en attente de validation
-  currency: String
-}
-```
-
----
-
-### 2.29 `notifications`
-```js
-{
-  userId: ObjectId,
-  type: { type: String, enum: ['order', 'payment', 'message', 'promo', 'system'] },
-  title: String,
-  body: String,
-  data: Object,                 // payload (orderId, etc.)
-  channel: { type: String, enum: ['in_app', 'email', 'sms', 'push'] },
-  readAt: Date,
-  sentAt: Date
-}
-```
-
----
-
-### 2.30 `messages` & 2.31 `conversations`
-Messagerie client ↔ vendeur.
-```js
-// conversations
-{
-  participants: [{ userId: ObjectId, role: String }],
-  productId: ObjectId,          // optionnel
-  orderId: ObjectId,            // optionnel
-  lastMessage: String,
-  lastMessageAt: Date,
-  unread: { clientCount: Number, sellerCount: Number }
-}
-
-// messages
-{
-  conversationId: ObjectId,
-  senderId: ObjectId,
-  content: String,
-  attachments: [String],
-  readAt: Date
-}
-```
-
----
-
-### 2.32 `supportTickets`
-```js
-{
-  userId: ObjectId,
-  subject: String,
-  description: String,
-  category: { type: String, enum: ['order', 'payment', 'account', 'other'] },
-  priority: { type: String, enum: ['low', 'medium', 'high'] },
-  status: { type: String, enum: ['open', 'in_progress', 'resolved', 'closed'] },
-  assignedTo: ObjectId,
-  messages: [{ userId: ObjectId, message: String, attachments: [String], createdAt: Date }]
-}
-```
-
----
-
-### 2.33 `banners`
-Bannières pour la home / homepage vendeur.
-```js
-{
-  title: String,
-  image: String,
-  link: String,
-  position: { type: String, enum: ['home_top', 'home_middle', 'category', 'shop'] },
-  targetId: ObjectId,
-  startsAt: Date,
-  endsAt: Date,
-  isActive: Boolean
-}
-```
-
----
-
-### 2.34 `roles` & `permissions` (RBAC avancé, optionnel)
-```js
-// roles
-{ name: String, permissions: [String] }
-
-// permissions
-{ code: String, description: String }
-```
-
----
-
-### 2.35 `sessions`
-```js
-{
-  userId: ObjectId,
-  refreshTokenHash: String,
-  userAgent: String,
-  ip: String,
-  expiresAt: Date,
-  revokedAt: Date
-}
-```
-
----
-
-### 2.36 `tokens`
-Email verification / reset password / OTP / 2FA.
-```js
-{
-  userId: ObjectId,
-  type: { type: String, enum: ['email_verification', 'password_reset', 'otp', '2fa'] },
-  tokenHash: String,
-  expiresAt: Date,
-  usedAt: Date
-}
-```
-
----
-
-### 2.37 `auditLogs`
-```js
-{
-  userId: ObjectId,
-  action: String,               // 'product.update', 'order.cancel'...
-  resource: String,
-  resourceId: ObjectId,
-  before: Object,
-  after: Object,
-  ip: String,
-  userAgent: String
-}
-```
-
----
-
-### 2.38 `settings`
-Paramètres globaux (clé/valeur).
-```js
-{
-  key: { type: String, unique: true },
-  value: Mixed,
-  group: String                 // 'payment', 'shipping', 'general'...
-}
-```
-
----
-
-### 2.39 `taxes`
-```js
-{
-  name: String,                 // "TVA 19.25%"
-  rate: Number,
-  country: String,
-  region: String,
-  appliesTo: { type: String, enum: ['all', 'category', 'product'] },
-  isActive: Boolean
-}
-```
-
----
-
-### 2.40 `files`
-Table centrale des uploads (images, PDF factures…).
-```js
-{
-  ownerId: ObjectId,
-  ownerType: String,            // 'product', 'user', 'shop'...
-  filename: String,
-  url: String,
-  mimeType: String,
-  size: Number,
-  provider: { type: String, enum: ['local', 's3', 'cloudinary'] }
-}
-```
-
----
-
-## 3. Relations principales (résumé)
-
-```
-User (1) ──(1)── Client
-User (1) ──(1)── Seller ──(1..n)── Shop ──(1..n)── Product ──(1..n)── ProductVariant
-Client (1) ──(1..n)── Order ──(1..n)── OrderItem ──(n..1)── Product
-Client (1) ──(1..n)── Cart / Wishlist / Address / Review
-Order (1) ──(1..n)── Payment / Shipment / Refund / Return
-Seller (1) ──(1..n)── Payout / Transaction
-User (1) ──(1..n)── Notification / Message / SupportTicket
-```
-
----
-
-## 4. Index recommandés (performance)
-
-- `users.email` (unique), `users.phone` (unique sparse)
-- `products`: text index (`title`, `description`, `tags`), `categoryId`, `shopId`, `status`
-- `orders`: `clientId`, `items.sellerId`, `orderStatus`, `placedAt`
-- `reviews`: `productId + userId` unique
-- `addresses.location` : `2dsphere` (géolocalisation livraison)
-- `carts.expiresAt` : TTL index
-- `sessions.expiresAt` : TTL index
-- `tokens.expiresAt` : TTL index
-- `notifications.userId + readAt`
-
----
-
-## 5. Bonnes pratiques pour une API robuste
-
-1. **Auth JWT** (access + refresh tokens) + rôles (`client`, `seller`, `admin`).
-2. **Validation** avec `Joi` ou `Zod` sur chaque endpoint.
-3. **Pagination** systématique (`?page=&limit=` + curseur pour listings lourds).
-4. **Soft delete** (`deletedAt`) plutôt que suppression dure.
-5. **Snapshots** : en commande, copier prix/titre/adresse pour rester cohérent même si le produit change.
-6. **Transactions MongoDB** (replica set) pour créer `Order + Payment + StockMovement` atomiquement.
-7. **Idempotence** : clé unique sur création de paiement / commande (`Idempotency-Key`).
-8. **Rate limiting** (`express-rate-limit`) + Helmet + CORS strict.
-9. **Logs structurés** (pino/winston) + auditLogs pour traçabilité.
-10. **Uploads** via `multer` → S3 / Cloudinary (ne jamais stocker localement en prod).
-11. **Webhooks** pour paiements (Stripe, MoMo…) avec signature vérifiée.
-12. **Tests** : unitaires (Jest) + intégration (Supertest).
-13. **Doc API** : Swagger / OpenAPI.
-14. **Env vars** via `dotenv`, secrets hors du repo.
-
----
-
-## 6. Structure de dossiers suggérée pour l’API
+## Structure de dossiers recommandée pour l'API
 
 ```
 src/
-  config/              # db, env, logger
-  models/              # schemas Mongoose (1 fichier par collection)
-  controllers/
-  services/            # logique métier
-  routes/
-  middlewares/         # auth, rbac, validate, errorHandler
-  validators/          # Joi/Zod schemas
-  utils/
-  jobs/                # cron / queues (BullMQ)
-  webhooks/
+  config/              db, env, logger, constants (plans, trust-rules)
+  models/              1 fichier par collection (User.js, Seller.js, ...)
+  controllers/         handlers HTTP, minces
+  services/            logique métier (orderService, payoutService, trustService...)
+  middlewares/         auth, rbac, validate, errorHandler, rateLimit
+  validators/          schémas Joi / Zod par endpoint
+  routes/              définition des routes Express
+  jobs/                crons (autoConfirm, payoutRetry, subscriptionExpiry, reminders)
+  webhooks/            stripe, orange, mtn
+  integrations/        wrappers API (stripe.js, orangeMoney.js, mtnMoney.js)
+  utils/               helpers (qr, slug, money, dates)
   app.js
   server.js
 ```
 
 ---
 
-Avec ce schéma, tu couvres **authentification multi-rôles**, **gestion catalogue**, **commandes & paiements**, **logistique**, **relation client/vendeur**, **marketing (coupons, promos, bannières)**, **finances (wallet, payouts, ledger)** et **opérations admin (audit, support, disputes)** — soit tout ce qu’il faut pour une marketplace e-commerce sérieuse.
+## Checklist de mise en route
+
+1. ✅ Valider ce schéma avec toi
+2. Créer le projet Node.js : `npm init -y`, installer Express + Mongoose + Joi + bcrypt + jsonwebtoken + dotenv + helmet + cors + express-rate-limit + pino
+3. Mettre en place la config DB + variables d'environnement
+4. Créer les 15 modèles Mongoose
+5. Implémenter l'auth (register/login/refresh/verify)
+6. Implémenter le CRUD des entités publiques (catégories, produits, shops)
+7. Implémenter le flux commande + paiement + payouts
+8. Implémenter les crons (auto-confirm, retry payouts, subscription)
+9. Implémenter la messagerie et les groupes
+10. Swagger / OpenAPI
+11. Tests (Jest + Supertest)
+12. Déploiement
+
+**C'est ton document de référence. On peut passer au code quand tu veux.**
